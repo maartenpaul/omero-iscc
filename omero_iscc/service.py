@@ -23,6 +23,15 @@ OMERO_PWD = os.getenv("OMERO_ISCC_PASSWORD", "omero")
 POLL_SECONDS = int(os.getenv("OMERO_ISCC_POLL_SECONDS", "5"))
 PERSIST_DIR = os.getenv("OMERO_ISCC_PERSIST_DIR", "/data")
 RESET_STATE = os.getenv("OMERO_ISCC_RESET_STATE", "false").lower() == "true"
+# Maximum time to wait for an image's import to finish before processing it
+# anyway. Reading pixels before the (in-place / ln_s) import is committed makes
+# the OMERO server create an empty pixel buffer in /OMERO/Pixels/<id> that
+# permanently shadows the real data (black image). We therefore defer reads
+# until rendering settings exist (created at the end of import), giving up after
+# this timeout so a stuck import cannot wedge the queue forever.
+READINESS_TIMEOUT_SECONDS = int(
+    os.getenv("OMERO_ISCC_READINESS_TIMEOUT_SECONDS", "900")
+)
 NAMESPACE = "org.iscc.omero"
 
 # Global objects
@@ -102,6 +111,61 @@ def connect_omero() -> bool:
     except Exception as e:
         logger.error(f"Connection error: {e}")
         return False
+
+
+def _has_rendering_settings(image: ImageWrapper) -> bool:
+    """Return True if the image's pixels already have rendering settings.
+
+    OMERO generates default rendering settings (a RenderingDef) at the very end
+    of import via resetDefaultsInSet, which requires a successful read of the
+    original pixel data. Their existence is therefore a reliable signal that the
+    import is complete and that reading pixels will resolve to the real file
+    rather than fabricating an empty shadow buffer. This is a metadata-only
+    query and does NOT touch pixel data.
+    """
+    try:
+        pixels_id = image.getPrimaryPixels().getId()
+        query = "SELECT count(r.id) FROM RenderingDef r WHERE r.pixels.id = :pid"
+        params = omero.sys.ParametersI()
+        params.addLong("pid", pixels_id)
+        result = conn.getQueryService().projection(query, params, conn.SERVICE_OPTS)
+        return bool(result) and result[0][0].val > 0
+    except Exception as e:
+        logger.warning(f"Could not check rendering settings for image: {e}")
+        return False
+
+
+def _image_age_seconds(image: ImageWrapper) -> Optional[float]:
+    """Seconds since the image was created, or None if it cannot be determined."""
+    try:
+        # Gateway-wrapped events return getTime() as an int (ms); raw model
+        # objects return an RTime. Handle both.
+        t = image.getDetails().getCreationEvent().getTime()
+        created_ms = t.getValue() if hasattr(t, "getValue") else t
+        return time.time() - created_ms / 1000.0
+    except Exception:
+        return None
+
+
+def image_ready_for_processing(image: ImageWrapper) -> bool:
+    """Return True only once it is safe to read the image's pixels.
+
+    Reading pixels before the import is committed causes the server to create an
+    empty pixel buffer that permanently shadows the real (in-place linked) data.
+    We defer until rendering settings exist; if they never appear within
+    READINESS_TIMEOUT_SECONDS we process anyway so a broken import cannot block
+    every newer image forever.
+    """
+    if _has_rendering_settings(image):
+        return True
+    age = _image_age_seconds(image)
+    if age is not None and age > READINESS_TIMEOUT_SECONDS:
+        logger.warning(
+            f"Image {image.getId()} has no rendering settings after "
+            f"{READINESS_TIMEOUT_SECONDS}s; processing anyway"
+        )
+        return True
+    return False
 
 
 def process_image(image: ImageWrapper):
@@ -244,9 +308,20 @@ def run():
                         image_ids = [r[0].val for r in id_result]
                         logger.debug(f"All image IDs in database: {image_ids}")
             else:
-                # Wrap raw objects with ImageWrapper for easier access
+                # Wrap raw objects with ImageWrapper for easier access.
+                # Images are ordered by ascending ID; if one is not yet ready
+                # (import still in progress), stop this round WITHOUT advancing
+                # last_image_id so it is retried on the next poll. Newer images
+                # have higher IDs and are at least as unlikely to be ready, so
+                # breaking here also avoids reading their pixels prematurely.
                 for img_raw in images_raw:
                     image = ImageWrapper(conn, img_raw)
+                    if not image_ready_for_processing(image):
+                        logger.info(
+                            f"Image {image.getId()} import not complete yet, "
+                            f"deferring to next poll"
+                        )
+                        break
                     process_image(image)
                     images_processed += 1
 
