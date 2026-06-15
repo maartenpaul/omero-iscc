@@ -11,7 +11,9 @@ services:
       - omero-db-data:/var/lib/postgresql/data
 
   omero-server:
-    image: openmicroscopy/omero-server:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.omero-server
     depends_on:
       - omero-db
     environment:
@@ -28,6 +30,10 @@ services:
       - omero-net
     volumes:
       - ./omero-data:/OMERO
+      # Source data for in-place imports, mounted read-only at the SAME absolute
+      # path the server will store in ManagedRepository symlinks. Must stay mounted
+      # for the life of the imported data (ln_s keeps no copy in OMERO).
+      - /data/biocodes-storage/data:/data/biocodes-storage/data:ro
     ports:
       - "4064:4064"   # <-- Expose OMERO Insight / API port
 

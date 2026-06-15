@@ -1,0 +1,7 @@
+FROM openmicroscopy/omero-server:latest
+
+# Add omero-cli-transfer so in-place imports (omero transfer unpack --ln_s_import)
+# can be run from inside the container, where /OMERO/ManagedRepository is local.
+USER root
+RUN /opt/omero/server/venv3/bin/pip install --no-cache-dir omero-cli-transfer
+USER omero-server
