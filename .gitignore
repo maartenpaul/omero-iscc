@@ -217,6 +217,9 @@ testdata
 dumpster
 iscc-data
 
+# Database backups
+*.sql
+
 # AI
 .claude
 .mcp.json
